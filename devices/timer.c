@@ -20,6 +20,9 @@
 /* Number of timer ticks since OS booted. */
 static int64_t ticks;
 
+/* List of sleeping threads. */
+static struct list sleep_list;
+
 /* Number of loops per timer tick.
    Initialized by timer_calibrate(). */
 static unsigned loops_per_tick;
@@ -43,6 +46,8 @@ timer_init (void) {
 	outb (0x40, count >> 8);
 
 	intr_register_ext (0x20, timer_interrupt, "8254 Timer");
+
+	list_init (&sleep_list);
 }
 
 /* Calibrates loops_per_tick, used to implement brief delays. */
@@ -87,14 +92,31 @@ timer_elapsed (int64_t then) {
 	return timer_ticks () - then;
 }
 
+/* Compares the wakeup_tick of two threads. */
+static bool
+thread_wakeup_less (const struct list_elem *a, const struct list_elem *b, void *aux UNUSED) {
+	const struct thread *thread_a = list_entry (a, struct thread, elem);
+	const struct thread *thread_b = list_entry (b, struct thread, elem);
+	return thread_a->wakeup_tick < thread_b->wakeup_tick;
+}
+
 /* Suspends execution for approximately TICKS timer ticks. */
 void
 timer_sleep (int64_t ticks) {
-	int64_t start = timer_ticks ();
+	if (ticks <= 0) {
+		return;
+	}
+
+	int64_t wake_at = timer_ticks () + ticks;
+	struct thread *cur = thread_current ();
 
 	ASSERT (intr_get_level () == INTR_ON);
-	while (timer_elapsed (start) < ticks)
-		thread_yield ();
+
+	enum intr_level old_level = intr_disable ();
+	cur->wakeup_tick = wake_at;
+	list_insert_ordered (&sleep_list, &cur->elem, thread_wakeup_less, NULL);
+	thread_block ();	
+	intr_set_level (old_level);
 }
 
 /* Suspends execution for approximately MS milliseconds. */
@@ -126,6 +148,17 @@ static void
 timer_interrupt (struct intr_frame *args UNUSED) {
 	ticks++;
 	thread_tick ();
+
+	while (!list_empty (&sleep_list)) {
+		struct list_elem *e = list_front (&sleep_list);
+		struct thread *t = list_entry (e, struct thread, elem);
+		if (t->wakeup_tick <= ticks) {
+			list_pop_front (&sleep_list);
+			thread_unblock (t);
+		} else {
+			break; /* Since the list is sorted, no need to check further. */
+		}
+	}
 }
 
 /* Returns true if LOOPS iterations waits for more than one timer

@@ -1,0 +1,15 @@
+**/build/
+*.o
+*.d
+*.asm
+*.out
+*.img
+*.dsk
+bochsout.txt
+.gdb_history
+.vscode/
+.idea/
+*.swp
+pintos_*.txt
+googld-cloud-sdk/
+*.tar.gz

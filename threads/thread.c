@@ -11,6 +11,7 @@
 #include "threads/synch.h"
 #include "threads/vaddr.h"
 #include "intrinsic.h"
+#include "devices/timer.h"
 #ifdef USERPROG
 #include "userprog/process.h"
 #endif
@@ -27,6 +28,7 @@
 /* List of processes in THREAD_READY state, that is, processes
    that are ready to run but not actually running. */
 static struct list ready_list;
+static struct list all_list;
 
 /* Idle thread. */
 static struct thread *idle_thread;
@@ -39,6 +41,9 @@ static struct lock tid_lock;
 
 /* Thread destruction requests */
 static struct list destruction_req;
+
+/*System load average*/
+static int64_t load_avg;
 
 /* Statistics. */
 static long long idle_ticks;    /* # of timer ticks spent idle. */
@@ -62,6 +67,18 @@ static void init_thread (struct thread *, const char *name, int priority);
 static void do_schedule(int status);
 static void schedule (void);
 static tid_t allocate_tid (void);
+
+
+static void update_load_avg(void);
+static void update_recent_cpu(struct thread *t, void *aux UNUSED);
+static void recalculate_priority(struct thread *t, void *aux UNUSED);
+
+/* --- project 1: priority scheduling --- */
+/* compare priority of threads */
+bool compare_priority(const struct list_elem *a, const struct list_elem *b, void *aux UNUSED) {
+	return list_entry(a, struct thread, elem)->priority > list_entry(b, struct thread, elem)->priority;
+}
+/* --- project 1: priority scheduling --- */
 
 /* Returns true if T appears to point to a valid thread. */
 #define is_thread(t) ((t) != NULL && (t)->magic == THREAD_MAGIC)
@@ -92,30 +109,70 @@ static uint64_t gdt[3] = { 0, 0x00af9a000000ffff, 0x00cf92000000ffff };
 
    It is not safe to call thread_current() until this function
    finishes. */
+// void
+// thread_init (void) {
+// 	ASSERT (intr_get_level () == INTR_OFF);
+
+// 	struct desc_ptr gdt_ds = {
+// 		.size = sizeof (gdt) - 1,
+// 		.address = (uint64_t) gdt
+// 	};
+// 	lgdt (&gdt_ds);
+
+// 	lock_init (&tid_lock);
+// 	list_init (&ready_list);
+// 	list_init (&destruction_req);
+// 	list_init (&all_list);
+
+// 	initial_thread = running_thread ();
+// 	initial_thread->tid = allocate_tid ();
+// 	initial_thread->status = THREAD_RUNNING;
+// 	initial_thread->magic = THREAD_MAGIC;
+
+// 	initial_thread->nice = 0;
+// 	initial_thread->recent_cpu = 0;
+
+// 	if (thread_mlfqs)
+// 		initial_thread->priority = PRI_MAX;
+// 	else
+// 		initial_thread->priority = PRI_DEFAULT;
+
+// 	initial_thread->original_priority = initial_thread->priority;
+// 	initial_thread->waiting_for_lock = NULL;
+// 	list_init(&initial_thread->donations);
+
+// 	list_push_back(&all_list, &initial_thread->allelem);
+
+// 	load_avg = 0;
+// }
+
 void
 thread_init (void) {
-	ASSERT (intr_get_level () == INTR_OFF);
+  ASSERT (intr_get_level () == INTR_OFF);
 
-	/* Reload the temporal gdt for the kernel
-	 * This gdt does not include the user context.
-	 * The kernel will rebuild the gdt with user context, in gdt_init (). */
-	struct desc_ptr gdt_ds = {
-		.size = sizeof (gdt) - 1,
-		.address = (uint64_t) gdt
-	};
-	lgdt (&gdt_ds);
+  struct desc_ptr gdt_ds = {
+    .size = sizeof (gdt) - 1,
+    .address = (uint64_t) gdt
+  };
+  lgdt (&gdt_ds);
 
-	/* Init the globla thread context */
-	lock_init (&tid_lock);
-	list_init (&ready_list);
-	list_init (&destruction_req);
+  /* 전역 컨텍스트 초기화 */
+  lock_init (&tid_lock);
+  list_init (&ready_list);
+  list_init (&destruction_req);
+  list_init (&all_list);
 
-	/* Set up a thread structure for the running thread. */
-	initial_thread = running_thread ();
-	init_thread (initial_thread, "main", PRI_DEFAULT);
-	initial_thread->status = THREAD_RUNNING;
-	initial_thread->tid = allocate_tid ();
+  initial_thread = running_thread ();
+  init_thread (initial_thread, "main", PRI_DEFAULT);  /* 여기서 all_list에 삽입됨 */
+  initial_thread->status = THREAD_RUNNING;
+  initial_thread->tid = allocate_tid ();
+
+  /* MLFQS 전역 */
+  load_avg = 0;
 }
+
+
+
 
 /* Starts preemptive thread scheduling by enabling interrupts.
    Also creates the idle thread. */
@@ -137,21 +194,77 @@ thread_start (void) {
    Thus, this function runs in an external interrupt context. */
 void
 thread_tick (void) {
-	struct thread *t = thread_current ();
+  struct thread *t = thread_current ();
 
-	/* Update statistics. */
-	if (t == idle_thread)
-		idle_ticks++;
+  /* 통계 업데이트 */
+  if (t == idle_thread) idle_ticks++;
 #ifdef USERPROG
-	else if (t->pml4 != NULL)
-		user_ticks++;
+  else if (t->pml4 != NULL) user_ticks++;
 #endif
-	else
-		kernel_ticks++;
+  else kernel_ticks++;
 
-	/* Enforce preemption. */
-	if (++thread_ticks >= TIME_SLICE)
-		intr_yield_on_return ();
+//   if (thread_mlfqs) {
+//     /* 실행 중(비-idle) 스레드의 recent_cpu += 1 */
+//     if (t != idle_thread) {
+//       t->recent_cpu = FP_ADD_INT(t->recent_cpu, 1);
+//     }
+
+//     /* 매 1초마다: load_avg, recent_cpu 재계산 */
+//     if (timer_ticks() % TIMER_FREQ == 0) {
+//       update_load_avg();
+//       thread_foreach(update_recent_cpu, NULL);   /* 인터럽트 OFF 컨텍스트 */
+//     }
+
+//     /* 매 4틱마다: priority 재계산 + ready_list 재정렬 + 필요 시 선점 */
+//     if (timer_ticks() % 4 == 0) {
+//       enum intr_level old = intr_disable();
+//       thread_foreach(recalculate_priority, NULL);
+//       list_sort(&ready_list, compare_priority, NULL);
+//       intr_set_level(old);
+//       /* 더 높은 우선순위가 준비됐으면 양보(컨텍스트에 맞게) */
+//       thread_check_and_yield();
+//     }
+//   }
+	if (thread_mlfqs) {
+		if (t != idle_thread) {
+		t->recent_cpu = FP_ADD_INT(t->recent_cpu, 1);
+		}
+
+		if (timer_ticks() % TIMER_FREQ == 0) {
+		update_load_avg();
+		thread_foreach(update_recent_cpu, NULL);   // 인터럽트 OFF 컨텍스트에서 OK
+		}
+
+		if (timer_ticks() % 4 == 0) {
+		// priority만 재계산하고
+		thread_foreach(recalculate_priority, NULL);
+		// ready_list 재정렬만 해줘
+		list_sort(&ready_list, compare_priority, NULL);
+
+		// !!! 여기서 thread_check_and_yield() 호출하지 말기 !!!
+		}
+	}
+
+  /* RR/MLFQS 공통: 타임슬라이스 선점 */
+  if (++thread_ticks >= TIME_SLICE)
+    intr_yield_on_return ();
+}
+
+
+/* Iterates over all threads and applies FUNCTION to each one.
+   Interrupts must be off. */
+void
+thread_foreach (thread_action_func *function, void *aux)
+{
+  struct list_elem *e;
+
+  ASSERT (intr_get_level () == INTR_OFF);
+
+  for (e = list_begin (&all_list); e != list_end (&all_list);
+       e = list_next (e)) {
+      struct thread *t = list_entry (e, struct thread, allelem);
+      function (t, aux);
+    }
 }
 
 /* Prints thread statistics. */
@@ -207,6 +320,10 @@ thread_create (const char *name, int priority,
 	/* Add to run queue. */
 	thread_unblock (t);
 
+	if (t->priority > thread_current ()->priority) {
+		thread_yield ();
+	}
+
 	return tid;
 }
 
@@ -229,7 +346,7 @@ thread_block (void) {
    make the running thread ready.)
 
    This function does not preempt the running thread.  This can
-   be important: if the caller had disabled interrupts itself,
+   be important: if the caller had disabled interrupts itself, 
    it may expect that it can atomically unblock a thread and
    update other data. */
 void
@@ -240,9 +357,11 @@ thread_unblock (struct thread *t) {
 
 	old_level = intr_disable ();
 	ASSERT (t->status == THREAD_BLOCKED);
-	list_push_back (&ready_list, &t->elem);
+	list_insert_ordered(&ready_list, &t->elem, compare_priority, NULL);
 	t->status = THREAD_READY;
 	intr_set_level (old_level);
+
+	//thread_check_and_yield(); //????
 }
 
 /* Returns the name of the running thread. */
@@ -288,6 +407,7 @@ thread_exit (void) {
 	/* Just set our status to dying and schedule another process.
 	   We will be destroyed during the call to schedule_tail(). */
 	intr_disable ();
+	list_remove (&thread_current ()->allelem);
 	do_schedule (THREAD_DYING);
 	NOT_REACHED ();
 }
@@ -303,15 +423,82 @@ thread_yield (void) {
 
 	old_level = intr_disable ();
 	if (curr != idle_thread)
-		list_push_back (&ready_list, &curr->elem);
+		list_insert_ordered (&ready_list, &curr->elem, compare_priority, NULL);
 	do_schedule (THREAD_READY);
 	intr_set_level (old_level);
 }
 
+/* Checks if the current thread should yield, and does so if necessary. */
+void
+thread_check_and_yield (void) {
+    if (!list_empty(&ready_list) && thread_current()->priority < list_entry(list_front(&ready_list), struct thread, elem)->priority) {
+        thread_yield();
+    }
+}
+
+// void
+// thread_check_and_yield (void) {
+//   /* 1) 인터럽트 문맥: thread_yield() 금지 → 반환 직후 양보 예약 */
+//   if (intr_context()) {
+//     if (!list_empty(&ready_list)) {
+//       int top = list_entry(list_front(&ready_list), struct thread, elem)->priority;
+//       if (thread_current()->priority < top)
+//         intr_yield_on_return();   // ← 이거면 충분
+//     }
+//     return;
+//   }
+
+//   /* 2) 스레드 문맥: 판별만 잠깐 IF=OFF로 보호하고, 복원 후 yield */
+//   enum intr_level old = intr_disable();
+//   bool need_yield = false;
+//   if (!list_empty(&ready_list)) {
+//     int top = list_entry(list_front(&ready_list), struct thread, elem)->priority;
+//     if (thread_current()->priority < top) need_yield = true;
+//   }
+//   intr_set_level(old);
+
+//   if (need_yield) {
+//     thread_yield();  // 내부에서 스스로 IF 제어/복원
+//   }
+// }
+
+
+
 /* Sets the current thread's priority to NEW_PRIORITY. */
 void
 thread_set_priority (int new_priority) {
-	thread_current ()->priority = new_priority;
+	enum intr_level old_level = intr_disable ();
+	struct thread *current = thread_current ();
+
+	if(thread_mlfqs){
+		return;
+	}
+
+	// 1. Set the thread's base priority.
+	current->original_priority = new_priority;
+
+	// 2. Recalculate the effective priority.
+	// It's the maximum of its base priority and the highest donated priority.
+	int highest_donation = -1;
+	if (!list_empty(&current->donations)) {
+		// The donations list should be kept sorted by priority.
+		highest_donation = list_entry(list_front(&current->donations), struct thread, donation_elem)->priority;
+	}
+
+	if (current->original_priority > highest_donation) {
+		current->priority = current->original_priority;
+	} else {
+		current->priority = highest_donation;
+	}
+
+	// 3. Yield if the current thread is no longer the highest priority.
+	if (!list_empty(&ready_list)) {
+		struct thread *highest_ready = list_entry(list_front(&ready_list), struct thread, elem);
+		if (current->priority < highest_ready->priority) {
+			thread_yield();
+		}
+	}
+	intr_set_level (old_level);
 }
 
 /* Returns the current thread's priority. */
@@ -320,31 +507,73 @@ thread_get_priority (void) {
 	return thread_current ()->priority;
 }
 
+static void update_recent_cpu(struct thread *t, void *aux UNUSED){
+
+	if (t == idle_thread) return;
+	// decay = (2 * load_avg) / (2* load_avg + 1)
+	int64_t decay1 = FP_MUL_INT(load_avg,2);
+	int64_t decay2 = FP_ADD_INT(decay1, 1);
+	int64_t decay = FP_DIV(decay1,decay2);
+
+	t->recent_cpu = FP_ADD_INT(FP_MUL(decay, t->recent_cpu), t->nice);
+}
+
+static void update_load_avg(void) {
+    int ready_threads = list_size(&ready_list);
+    if (thread_current() != idle_thread) {
+        ready_threads++;
+    }
+
+    // load_avg = (59/60) * load_avg + (1/60) * ready_threads
+    load_avg = FP_ADD(FP_MUL(FP_DIV_INT(INT_TO_FP(59), 60), load_avg),
+                      FP_DIV_INT(INT_TO_FP(ready_threads), 60));
+}
+
+static void
+recalculate_priority(struct thread *t, void *aux UNUSED){
+	if (t == idle_thread) { t->priority = PRI_MIN; return; }
+	int val = FP_TO_INT_ROUND(FP_DIV_INT(t->recent_cpu, 4));
+	int new_priority = PRI_MAX - val - (t->nice * 2);
+	if(new_priority < PRI_MIN){
+		t->priority = PRI_MIN;
+	}
+	else if(new_priority > PRI_MAX){
+		t->priority = PRI_MAX;
+	}
+	else{
+		t->priority = new_priority;
+	}
+}
+
 /* Sets the current thread's nice value to NICE. */
 void
-thread_set_nice (int nice UNUSED) {
-	/* TODO: Your implementation goes here */
+thread_set_nice (int nice) {
+	struct thread *current = thread_current();
+	current->nice = nice;
+	recalculate_priority(current, NULL);
+	thread_check_and_yield();
 }
 
 /* Returns the current thread's nice value. */
 int
 thread_get_nice (void) {
 	/* TODO: Your implementation goes here */
-	return 0;
+	return thread_current()->nice;
 }
 
 /* Returns 100 times the system load average. */
 int
 thread_get_load_avg (void) {
 	/* TODO: Your implementation goes here */
-	return 0;
+	return FP_TO_INT_ROUND(FP_MUL_INT(load_avg, 100));
 }
 
 /* Returns 100 times the current thread's recent_cpu value. */
 int
 thread_get_recent_cpu (void) {
 	/* TODO: Your implementation goes here */
-	return 0;
+	//return FP_TO_INT_ROUND(thread_current()->recent_cpu * 100);
+	return FP_TO_INT_ROUND(FP_MUL_INT(thread_current()->recent_cpu, 100));
 }
 
 /* Idle thread.  Executes when no other thread is ready to run.
@@ -363,7 +592,8 @@ idle (void *idle_started_ UNUSED) {
 	idle_thread = thread_current ();
 	sema_up (idle_started);
 
-	for (;;) {
+	for (;;)
+	{
 		/* Let someone else run. */
 		intr_disable ();
 		thread_block ();
@@ -397,19 +627,78 @@ kernel_thread (thread_func *function, void *aux) {
 
 /* Does basic initialization of T as a blocked thread named
    NAME. */
+// static void
+// init_thread (struct thread *t, const char *name, int priority) {
+// 	ASSERT (t != NULL);
+// 	ASSERT (PRI_MIN <= priority && priority <= PRI_MAX);
+// 	ASSERT (name != NULL);
+
+// 	memset (t, 0, sizeof *t);
+// 	t->status = THREAD_BLOCKED;
+// 	strlcpy (t->name, name, sizeof t->name);
+// 	t->tf.rsp = (uint64_t) t + PGSIZE - sizeof (void *);
+// 	t->priority = priority;
+
+// 	/* --- Project 1: Priority Donation --- */
+// 	t->original_priority = priority;
+// 	t->waiting_for_lock = NULL;
+// 	list_init(&t->donations);
+
+// 	t->nice = 0;
+// 	t->recent_cpu = 0;
+
+
+// 	t->magic = THREAD_MAGIC;
+// 	list_push_back (&all_list, &t->allelem);
+// }
+
 static void
 init_thread (struct thread *t, const char *name, int priority) {
-	ASSERT (t != NULL);
-	ASSERT (PRI_MIN <= priority && priority <= PRI_MAX);
-	ASSERT (name != NULL);
+  ASSERT (t != NULL);
+  ASSERT (name != NULL);
 
-	memset (t, 0, sizeof *t);
-	t->status = THREAD_BLOCKED;
-	strlcpy (t->name, name, sizeof t->name);
-	t->tf.rsp = (uint64_t) t + PGSIZE - sizeof (void *);
-	t->priority = priority;
-	t->magic = THREAD_MAGIC;
+  memset (t, 0, sizeof *t);
+  t->status = THREAD_BLOCKED;
+  strlcpy (t->name, name, sizeof t->name);
+  t->tf.rsp = (uint64_t) t + PGSIZE - sizeof (void *);
+
+  /* 우선순위 기부 관련 공통 필드 */
+  t->waiting_for_lock = NULL;
+  list_init(&t->donations);
+
+  if (thread_mlfqs) {
+    /* === MLFQS 모드: 부모 상속 없이 고정 초기값 사용 === */
+
+    if (!strcmp(name, "idle")) {
+      /* idle 스레드: nice=0, recent_cpu=0, priority=PRI_MIN */
+      t->nice = 0;
+      t->recent_cpu = 0;
+      t->priority = PRI_MIN;
+      t->original_priority = t->priority;
+    } else {
+      /* 일반 스레드(초기 main 포함): nice=0, recent_cpu=0에서 공식으로 priority 계산 */
+      t->nice = 0;
+      t->recent_cpu = 0;
+      /* priority = PRI_MAX - (recent_cpu/4) - 2*nice
+         (idle은 recalculate_priority()에서 제외 처리돼 있어야 함) */
+      recalculate_priority(t, NULL);
+      t->original_priority = t->priority;
+    }
+
+  } else {
+    /* === 비-MLFQS 모드: 인자로 받은 priority 사용 === */
+    ASSERT (PRI_MIN <= priority && priority <= PRI_MAX);
+    t->priority = priority;
+    t->original_priority = priority;
+    t->nice = 0;
+    t->recent_cpu = 0;
+  }
+
+  t->magic = THREAD_MAGIC;
+  list_push_back (&all_list, &t->allelem);
 }
+
+
 
 /* Chooses and returns the next thread to be scheduled.  Should
    return a thread from the run queue, unless the run queue is
@@ -474,7 +763,6 @@ thread_launch (struct thread *th) {
 	 * Note that, we SHOULD NOT use any stack from here
 	 * until switching is done. */
 	__asm __volatile (
-			/* Store registers that will be used. */
 			"push %%rax\n"
 			"push %%rbx\n"
 			"push %%rcx\n"
@@ -493,26 +781,26 @@ thread_launch (struct thread *th) {
 			"movq %%rdi, 72(%%rax)\n"
 			"movq %%rbp, 80(%%rax)\n"
 			"movq %%rdx, 88(%%rax)\n"
-			"pop %%rbx\n"              // Saved rcx
+			"pop %%rbx\n"
 			"movq %%rbx, 96(%%rax)\n"
-			"pop %%rbx\n"              // Saved rbx
+			"pop %%rbx\n"
 			"movq %%rbx, 104(%%rax)\n"
-			"pop %%rbx\n"              // Saved rax
+			"pop %%rbx\n"
 			"movq %%rbx, 112(%%rax)\n"
 			"addq $120, %%rax\n"
 			"movw %%es, (%%rax)\n"
 			"movw %%ds, 8(%%rax)\n"
 			"addq $32, %%rax\n"
-			"call __next\n"         // read the current rip.
+			"call __next\n"
 			"__next:\n"
 			"pop %%rbx\n"
 			"addq $(out_iret -  __next), %%rbx\n"
-			"movq %%rbx, 0(%%rax)\n" // rip
-			"movw %%cs, 8(%%rax)\n"  // cs
+			"movq %%rbx, 0(%%rax)\n"
+			"movw %%cs, 8(%%rax)\n"
 			"pushfq\n"
 			"popq %%rbx\n"
-			"mov %%rbx, 16(%%rax)\n" // eflags
-			"mov %%rsp, 24(%%rax)\n" // rsp
+			"mov %%rbx, 16(%%rax)\n"
+			"mov %%rsp, 24(%%rax)\n"
 			"movw %%ss, 32(%%rax)\n"
 			"mov %%rcx, %%rdi\n"
 			"call do_iret\n"

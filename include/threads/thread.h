@@ -5,6 +5,10 @@
 #include <list.h>
 #include <stdint.h>
 #include "threads/interrupt.h"
+
+/* Forward declaration of struct lock. */
+struct lock;
+
 #ifdef VM
 #include "vm/vm.h"
 #endif
@@ -27,6 +31,32 @@ typedef int tid_t;
 #define PRI_MIN 0                       /* Lowest priority. */
 #define PRI_DEFAULT 31                  /* Default priority. */
 #define PRI_MAX 63                      /* Highest priority. */
+
+
+/* 17.14 fixed-point 연산 매크로 (개선안) */
+/* 
+ * 개선 포인트:
+ * 1. 괄호 강화: 모든 인자(n, x, y)와 전체 식을 괄호로 감싸 안정성을 높입니다.
+ * 2. 일관성/가독성: (n)*F 대신 INT_TO_FP(n)을 재사용합니다.
+ * 3. 오버플로우 방지: 곱셈의 중간 결과를 int64_t로 처리하는 것을 명확히 합니다.
+ */
+
+#define F (1 << 14)
+
+#define INT_TO_FP(n)    ((n) * F)
+#define FP_TO_INT(x)    ((x) / F)
+#define FP_TO_INT_ROUND(x)  ( ((x) >= 0) ? (((x) + F / 2) / F) : (((x) - F / 2) / F) )
+
+#define FP_ADD(x, y)    ((x) + (y))
+#define FP_SUB(x, y)    ((x) - (y))
+#define FP_MUL(x, y)    ((((int64_t) (x)) * (y)) / F)
+#define FP_DIV(x, y)    ((((int64_t) (x)) * F) / (y))
+
+#define FP_ADD_INT(x, n)    ((x) + INT_TO_FP(n))
+#define FP_SUB_INT(x, n)    ((x) - INT_TO_FP(n))
+#define FP_MUL_INT(x, n)    ((x) * (n))
+#define FP_DIV_INT(x, n)    ((x) / (n))
+
 
 /* A kernel thread or user process.
  *
@@ -92,8 +122,22 @@ struct thread {
 	char name[16];                      /* Name (for debugging purposes). */
 	int priority;                       /* Priority. */
 
+	/* --- Project 1: Priority Donation --- */
+	int original_priority;          /* Priority before donation. */
+	struct lock *waiting_for_lock;  /* The lock this thread is waiting for. */
+	struct list donations;          /* List of threads that donated their priority to this thread. */
+	struct list_elem donation_elem; /* Element for the donations list. */
+
 	/* Shared between thread.c and synch.c. */
 	struct list_elem elem;              /* List element. */
+
+	/* Used by thread_foreach(). */
+	struct list_elem allelem;           /* List element for all threads list. */
+
+	int64_t wakeup_tick;
+
+	int64_t nice;
+	int64_t recent_cpu;
 
 #ifdef USERPROG
 	/* Owned by userprog/process.c. */
@@ -133,8 +177,18 @@ const char *thread_name (void);
 void thread_exit (void) NO_RETURN;
 void thread_yield (void);
 
+
+/* Performs some operation on thread t, given auxiliary data AUX. */
+typedef void thread_action_func (struct thread *t, void *aux);
+void thread_foreach (thread_action_func *func, void *aux);
+
+void thread_check_and_yield (void);
+
 int thread_get_priority (void);
 void thread_set_priority (int);
+
+
+
 
 int thread_get_nice (void);
 void thread_set_nice (int);
@@ -142,5 +196,6 @@ int thread_get_recent_cpu (void);
 int thread_get_load_avg (void);
 
 void do_iret (struct intr_frame *tf);
+bool compare_priority(const struct list_elem *a, const struct list_elem *b, void *aux UNUSED);
 
 #endif /* threads/thread.h */

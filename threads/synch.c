@@ -66,7 +66,7 @@ sema_down (struct semaphore *sema) {
 
 	old_level = intr_disable ();
 	while (sema->value == 0) {
-		list_push_back (&sema->waiters, &thread_current ()->elem);
+		list_insert_ordered (&sema->waiters, &thread_current ()->elem, (list_less_func *) &compare_priority, NULL);
 		thread_block ();
 	}
 	sema->value--;
@@ -103,16 +103,26 @@ sema_try_down (struct semaphore *sema) {
 
    This function may be called from an interrupt handler. */
 void
-sema_up (struct semaphore *sema) {
+sema_up (struct semaphore *sema)
+{
 	enum intr_level old_level;
 
 	ASSERT (sema != NULL);
 
 	old_level = intr_disable ();
-	if (!list_empty (&sema->waiters))
+
+	// Re-sort the waiters list before unblocking, in case priorities have changed.
+	if (!list_empty (&sema->waiters)) {
+        list_sort(&sema->waiters, compare_priority, NULL);
 		thread_unblock (list_entry (list_pop_front (&sema->waiters),
 					struct thread, elem));
+    }
+
 	sema->value++;
+
+    // Check if the current thread needs to yield.
+    thread_check_and_yield();
+
 	intr_set_level (old_level);
 }
 
@@ -188,8 +198,31 @@ lock_acquire (struct lock *lock) {
 	ASSERT (!intr_context ());
 	ASSERT (!lock_held_by_current_thread (lock));
 
+	struct thread *current = thread_current();
+
+	if (!thread_mlfqs) {
+		// If lock is held, set up donation.
+		if (lock->holder) {
+			current->waiting_for_lock = lock;
+			// Add myself to the holder's donation list, keeping it sorted.
+			list_insert_ordered(&lock->holder->donations, &current->donation_elem, compare_priority, NULL);
+
+			// Propagate priority upwards.
+			struct thread *t = lock->holder;
+			while (t && t->priority < current->priority) {
+				t->priority = current->priority;
+				t = t->waiting_for_lock ? t->waiting_for_lock->holder : NULL;
+			}
+		}
+	}
+
 	sema_down (&lock->semaphore);
-	lock->holder = thread_current ();
+
+	// After acquiring the lock.
+	lock->holder = current;
+	if (!thread_mlfqs) {
+		current->waiting_for_lock = NULL;
+	}
 }
 
 /* Tries to acquires LOCK and returns true if successful or false
@@ -222,9 +255,37 @@ lock_release (struct lock *lock) {
 	ASSERT (lock != NULL);
 	ASSERT (lock_held_by_current_thread (lock));
 
+	if (!thread_mlfqs) {
+		struct thread *current = thread_current();
+
+		// Remove donation links from threads that were waiting for THIS lock.
+		struct list_elem *e = list_begin(&current->donations);
+		while (e != list_end(&current->donations)) {
+			struct thread *t = list_entry(e, struct thread, donation_elem);
+			if (t->waiting_for_lock == lock) {
+				e = list_remove(e);
+			} else {
+				e = list_next(e);
+			}
+		}
+
+		// Recalculate the thread's effective priority.
+		int highest_donation = -1;
+		if (!list_empty(&current->donations)) {
+			highest_donation = list_entry(list_front(&current->donations), struct thread, donation_elem)->priority;
+		}
+
+		if (current->original_priority > highest_donation) {
+			current->priority = current->original_priority;
+		} else {
+			current->priority = highest_donation;
+		}
+	}
+
 	lock->holder = NULL;
 	sema_up (&lock->semaphore);
 }
+
 
 /* Returns true if the current thread holds LOCK, false
    otherwise.  (Note that testing whether some other thread holds
@@ -240,7 +301,16 @@ lock_held_by_current_thread (const struct lock *lock) {
 struct semaphore_elem {
 	struct list_elem elem;              /* List element. */
 	struct semaphore semaphore;         /* This semaphore. */
+	int priority;                       /* Waiting thread's priority. */
 };
+
+/* semaphore_elem의 우선순위를 비교하는 함수 */
+static bool
+compare_sema_priority (const struct list_elem *a, const struct list_elem *b, void *aux UNUSED) {
+    const struct semaphore_elem *sa = list_entry(a, struct semaphore_elem, elem);
+    const struct semaphore_elem *sb = list_entry(b, struct semaphore_elem, elem);
+    return sa->priority > sb->priority;
+}
 
 /* Initializes condition variable COND.  A condition variable
    allows one piece of code to signal a condition and cooperating
@@ -282,7 +352,8 @@ cond_wait (struct condition *cond, struct lock *lock) {
 	ASSERT (lock_held_by_current_thread (lock));
 
 	sema_init (&waiter.semaphore, 0);
-	list_push_back (&cond->waiters, &waiter.elem);
+	waiter.priority = thread_current ()->priority;
+	list_insert_ordered (&cond->waiters, &waiter.elem, (list_less_func *) &compare_sema_priority, NULL);
 	lock_release (lock);
 	sema_down (&waiter.semaphore);
 	lock_acquire (lock);
